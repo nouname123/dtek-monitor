@@ -99,29 +99,63 @@ function checkIsOutage(info) {
   return isOutageDetected
 }
 
+function parseDateTime(value) {
+  if (!value || typeof value !== "string") return {}
+  const timeMatch = value.match(/\b(\d{1,2}:\d{2})\b/)
+  const dateMatch = value.match(/\b(\d{2}\.\d{2})\.(\d{4})\b/)
+  return {
+    time: timeMatch?.[1],
+    shortDate: dateMatch?.[1],
+    fullDate: dateMatch?.[0],
+  }
+}
+
+function buildPinnedTitle(subType, startDate, endDate) {
+  const lowerReason = (subType || "").toLowerCase()
+  const isEmergency =
+    lowerReason.includes("авар") || lowerReason.includes("екст")
+  const label = isEmergency ? "🚨 Аварійне" : "🪫 Немає світла"
+
+  const start = parseDateTime(startDate)
+  const end = parseDateTime(endDate)
+
+  let endLabel = "час невідомо"
+  if (end.time) {
+    const isOtherDay =
+      end.fullDate && start.fullDate && end.fullDate !== start.fullDate
+    endLabel = isOtherDay
+      ? `до ${end.time} ${end.shortDate}`
+      : `до ${end.time}`
+  } else if (endDate?.trim()) {
+    endLabel = `до ${endDate.trim()}`
+  }
+
+  return `${label} • ${endLabel}`
+}
+
 function generateMessage(info) {
   console.log("🌀 Generating message...")
 
   const { sub_type, start_date, end_date } = info?.data?.[HOUSE] || {}
   const { updateTimestamp } = info || {}
 
-  const reason = capitalize(sub_type)
-  
-  // ВИПРАВЛЕННЯ: Більше не обрізаємо дату через split(" ")[0]
-  // trim() прибере зайві пробіли, якщо вони є
+  const reason = capitalize(sub_type) || "Невідомо"
   const begin = start_date ? start_date.trim() : "Невідомо"
   const end = end_date ? end_date.trim() : "Невідомо"
+  const update = updateTimestamp || "Невідомо"
+  const title = buildPinnedTitle(sub_type, start_date, end_date)
 
   return [
-    "⚡️ <b>За даними сайту ДТЕК зафіксовано:</b>",
+    `<b>${title}</b>`,
     "",
-    `⚠️ <i>${reason}</i>`,
-    `🪫 <code>${begin} — ${end}</code>`,
+    `⚠️ <b>Причина:</b> <i>${reason}</i>`,
+    `🕒 <b>Період:</b> <code>${begin} — ${end}</code>`,
     "",
-    "🤖 <i>Це повідомлення оновлюється автоматично</i>",
+    `<blockquote>🤖 Автоматичне сповіщення за даними <a href="${SHUTDOWNS_PAGE}">офіційного сайту ДТЕК</a>.`,
+    "Інформація оновлюється кожні 10 хвилин. Після відновлення електропостачання повідомлення буде видалено автоматично.</blockquote>",
     "",
-    `🔄 <i>Оновлення на сайті: ${updateTimestamp}</i>`,
-    `🕒 <i>Час перевірки: ${getCurrentTime()}</i>`,
+    `🔄 <i>Оновлено на сайті: ${update}</i>`,
+    `👁 <i>Перевірено: ${getCurrentTime()}</i>`,
   ].join("\n")
 }
 
@@ -149,7 +183,7 @@ function buildChangeMessage(prev, curr) {
     const prevReason = capitalize(prev.sub_type) || "Невідомо"
     const currReason = capitalize(curr.sub_type) || "Невідомо"
     lines.push(
-      `⚠️ <b>Причину змінено:</b> <i>${prevReason}</i> → <i>${currReason}</i>`
+      `⚠️ <b>Причина:</b> <i>${prevReason}</i> → <i>${currReason}</i>`
     )
   }
 
@@ -157,7 +191,7 @@ function buildChangeMessage(prev, curr) {
     const prevStart = prev.start_date || "Невідомо"
     const currStart = curr.start_date || "Невідомо"
     lines.push(
-      `🔄 <b>Час початку змінено:</b> <code>${prevStart}</code> → <code>${currStart}</code>`
+      `🕒 <b>Початок:</b> <code>${prevStart}</code> → <code>${currStart}</code>`
     )
   }
 
@@ -165,11 +199,13 @@ function buildChangeMessage(prev, curr) {
     const prevEnd = prev.end_date || "Невідомо"
     const currEnd = curr.end_date || "Невідомо"
     lines.push(
-      `🔄 <b>Час відновлення змінено:</b> <code>${prevEnd}</code> → <code>${currEnd}</code>`
+      `🕒 <b>Відновлення:</b> <code>${prevEnd}</code> → <code>${currEnd}</code>`
     )
   }
 
-  return lines.length > 0 ? lines.join("\n") : null
+  if (lines.length === 0) return null
+
+  return ["<b>🔄 ДТЕК оновив дані:</b>", "", ...lines].join("\n")
 }
 
 function isMessageLostError(description) {
@@ -278,6 +314,7 @@ async function sendNotification(message, snapshot, allowRecreate = true) {
         text: message,
         parse_mode: "HTML",
         disable_notification: disableNotification,
+        link_preview_options: { is_disabled: true },
       })
 
       if (data.ok) {
@@ -302,6 +339,7 @@ async function sendNotification(message, snapshot, allowRecreate = true) {
       message_id: lastMessage.message_id,
       text: message,
       parse_mode: "HTML",
+      link_preview_options: { is_disabled: true },
     })
 
     // Якщо повідомлення видалили вручну — скидаємо стан (і старі reply) та шлемо нове
