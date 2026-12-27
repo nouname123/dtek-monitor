@@ -12,11 +12,16 @@ import {
 import {
   capitalize,
   checkIsNight,
+  clearActiveMessage,
   deleteLastMessage,
   getCurrentTime,
   loadLastMessage,
+  loadResolvedMessages,
   saveLastMessage,
+  saveResolvedMessages,
 } from "./helpers.js"
+
+const RESOLVED_RETENTION_MS = 24 * 60 * 60 * 1000
 
 const GET_INFO_MAX_ATTEMPTS = 3
 const GET_INFO_RETRY_DELAY_MS = 5000
@@ -175,7 +180,28 @@ function generateMessage(info) {
     `🕒 <b>Період:</b> <code>${begin} — ${end}</code>`,
     "",
     `<blockquote>🤖 Автоматичне сповіщення за даними <a href="${SHUTDOWNS_PAGE}">сайту ДТЕК</a>.`,
-    "Інформація оновлюється кожні 10 хвилин. Після відновлення електропостачання повідомлення буде видалено автоматично.</blockquote>",
+    "Інформація оновлюється кожні 10 хвилин. Після відновлення електропостачання повідомлення видалиться через добу.</blockquote>",
+    "",
+    `🔄 <i>Оновлено на сайті: ${update}</i>`,
+    `👁 <i>Перевірено: ${getCurrentTime()}</i>`,
+  ].join("\n")
+}
+
+function generateResolvedMessage(lastMessage, info) {
+  const { updateTimestamp } = info || {}
+  const reason = capitalize(lastMessage.sub_type) || "Невідомо"
+  const begin = lastMessage.start_date ? lastMessage.start_date.trim() : "Невідомо"
+  const end = lastMessage.end_date ? lastMessage.end_date.trim() : "Невідомо"
+  const update = updateTimestamp || "Невідомо"
+
+  return [
+    "<b>✅ Завершено • Електропостачання</b>",
+    "",
+    `⚠️ <b>Причина:</b> <i>${reason}</i>`,
+    `🕒 <b>Було заплановано:</b> <code>${begin} — ${end}</code>`,
+    "",
+    `<blockquote>🤖 За даними <a href="${SHUTDOWNS_PAGE}">сайту ДТЕК</a> обмеження більше не зафіксовано.`,
+    "Це повідомлення та відповіді до нього видаляться через добу.</blockquote>",
     "",
     `🔄 <i>Оновлено на сайті: ${update}</i>`,
     `👁 <i>Перевірено: ${getCurrentTime()}</i>`,
@@ -478,26 +504,108 @@ async function sendNotification(message, snapshot, allowRecreate = true) {
   }
 }
 
+async function cleanupExpiredResolvedMessages() {
+  const resolved = loadResolvedMessages()
+  if (resolved.length === 0) return
+
+  const now = Date.now()
+  const expired = []
+  const stillPending = []
+
+  for (const entry of resolved) {
+    const resolvedAt = Number(entry?.resolved_at || 0)
+    if (now - resolvedAt >= RESOLVED_RETENTION_MS) {
+      expired.push(entry)
+    } else {
+      stillPending.push(entry)
+    }
+  }
+
+  if (expired.length === 0) return
+
+  console.log(
+    `🧹 Cleaning up ${expired.length} resolved outage message(s) older than 24h...`
+  )
+  for (const entry of expired) {
+    await deleteTrackedMessages(entry)
+  }
+
+  saveResolvedMessages(stillPending)
+}
+
+async function markOutageResolved(lastMessage, info) {
+  console.log(
+    "💚 Power restored! Unpinning and marking message as resolved (will delete in 24h)..."
+  )
+
+  if (lastMessage.message_id) {
+    await unpinMessage(lastMessage.message_id)
+  }
+
+  const replyIds = Array.isArray(lastMessage.reply_message_ids)
+    ? lastMessage.reply_message_ids
+    : []
+
+  try {
+    const resolvedText = generateResolvedMessage(lastMessage, info)
+    const data = await callTelegram("editMessageText", {
+      chat_id: TELEGRAM_CHAT_ID,
+      message_id: lastMessage.message_id,
+      text: resolvedText,
+      parse_mode: "HTML",
+      link_preview_options: { is_disabled: true },
+    })
+
+    if (!data.ok && isMessageLostError(data.description)) {
+      console.log(
+        "🟡 Outage message was already deleted manually, cleaning up replies..."
+      )
+      for (const replyId of replyIds) {
+        await deleteMessageById(replyId)
+      }
+      clearActiveMessage()
+      return
+    }
+
+    const isNotModified =
+      !data.ok && data.description?.includes("message is not modified")
+    if (!data.ok && !isNotModified) {
+      console.error("🔴 Failed to edit resolved message:", data)
+      return
+    }
+
+    const resolvedList = [
+      ...loadResolvedMessages(),
+      {
+        message_id: lastMessage.message_id,
+        reply_message_ids: replyIds,
+        resolved_at: Date.now(),
+      },
+    ]
+    clearActiveMessage({ resolved_messages: resolvedList })
+    console.log("🟢 Message marked as resolved and queued for 24h cleanup.")
+  } catch (error) {
+    console.error("🔴 Failed to mark outage as resolved:", error.message)
+    // На мережевих помилках залишаємо активний стан, щоб наступна перевірка повторила.
+  }
+}
+
 async function run() {
   const info = await getInfo()
   const isOutage = checkIsOutage(info)
+
+  // Завжди перевіряємо, чи не минула доба для вже завершених повідомлень
+  await cleanupExpiredResolvedMessages()
 
   // Сценарій 1: Світло Є
   if (!isOutage) {
     const lastMessage = loadLastMessage()
 
-    // Якщо у нас зберігся файл про відключення, значить світло ТІЛЬКИ ЩО дали
+    // Якщо у нас зберігся активний запис про відключення, значить світло ТІЛЬКИ ЩО дали
     if (lastMessage) {
-      console.log("💚 Power restored! Cleaning up outage messages...")
-
-      // Відкріплюємо основне повідомлення, видаляємо всі reply про перенесення та саме повідомлення
-      await deleteTrackedMessages(lastMessage)
-
-      // Тепер можна чистити файл.
-      // Наступне відключення прийде новим повідомленням.
-      deleteLastMessage()
+      await markOutageResolved(lastMessage, info)
     } else {
-      // Світло є, файлу нема — все стабільно добре, нічого не робимо
+      // Світло є, активного повідомлення нема — все стабільно добре
       console.log("✅ Stable power supply. No action needed.")
     }
     return

@@ -8,20 +8,43 @@ export function capitalize(str) {
   return str[0].toUpperCase() + str.slice(1).toLowerCase()
 }
 
-export function loadLastMessage() {
-  if (!fs.existsSync(LAST_MESSAGE_FILE)) return null
+function loadRawState() {
+  if (!fs.existsSync(LAST_MESSAGE_FILE)) return {}
 
   try {
     const rawData = fs.readFileSync(LAST_MESSAGE_FILE, "utf8").trim()
-    if (!rawData || rawData === "{}") return null
-
-    const lastMessage = JSON.parse(rawData)
-    if (!lastMessage.message_id) return null
-
-    return lastMessage
+    if (!rawData || rawData === "{}") return {}
+    const parsed = JSON.parse(rawData)
+    return parsed && typeof parsed === "object" ? parsed : {}
   } catch (e) {
-    return null
+    return {}
   }
+}
+
+function writeRawState(state) {
+  fs.mkdirSync(path.dirname(LAST_MESSAGE_FILE), { recursive: true })
+  const hasActive = Boolean(state.message_id)
+  const hasResolved =
+    Array.isArray(state.resolved_messages) && state.resolved_messages.length > 0
+
+  if (!hasActive && !hasResolved) {
+    // Замість видалення ми просто чистимо файл. Git буде задоволений.
+    fs.writeFileSync(LAST_MESSAGE_FILE, "{}")
+    return
+  }
+
+  fs.writeFileSync(LAST_MESSAGE_FILE, JSON.stringify(state))
+}
+
+export function loadLastMessage() {
+  const state = loadRawState()
+  if (!state.message_id) return null
+  return state
+}
+
+export function loadResolvedMessages() {
+  const state = loadRawState()
+  return Array.isArray(state.resolved_messages) ? state.resolved_messages : []
 }
 
 export function saveLastMessage({
@@ -31,27 +54,59 @@ export function saveLastMessage({
   start_date,
   end_date,
   reply_message_ids = [],
+  resolved_messages,
 } = {}) {
-  // Цей рядок автоматично створює папку artifacts, якщо її немає
-  fs.mkdirSync(path.dirname(LAST_MESSAGE_FILE), { recursive: true })
-  fs.writeFileSync(
-    LAST_MESSAGE_FILE,
-    JSON.stringify({
-      message_id,
-      date,
-      sub_type,
-      start_date,
-      end_date,
-      reply_message_ids,
-    })
-  )
+  const existing = loadRawState()
+  const resolved =
+    resolved_messages !== undefined
+      ? resolved_messages
+      : Array.isArray(existing.resolved_messages)
+        ? existing.resolved_messages
+        : []
+
+  const nextState = {
+    message_id,
+    date,
+    sub_type,
+    start_date,
+    end_date,
+    reply_message_ids,
+  }
+  if (resolved.length > 0) {
+    nextState.resolved_messages = resolved
+  }
+
+  writeRawState(nextState)
+}
+
+export function saveResolvedMessages(resolvedMessages) {
+  const existing = loadRawState()
+  const nextState = {}
+  if (existing.message_id) {
+    nextState.message_id = existing.message_id
+    nextState.date = existing.date
+    nextState.sub_type = existing.sub_type
+    nextState.start_date = existing.start_date
+    nextState.end_date = existing.end_date
+    nextState.reply_message_ids = Array.isArray(existing.reply_message_ids)
+      ? existing.reply_message_ids
+      : []
+  }
+  if (Array.isArray(resolvedMessages) && resolvedMessages.length > 0) {
+    nextState.resolved_messages = resolvedMessages
+  }
+
+  writeRawState(nextState)
+}
+
+export function clearActiveMessage({ resolved_messages } = {}) {
+  const resolved =
+    resolved_messages !== undefined ? resolved_messages : loadResolvedMessages()
+  writeRawState(resolved.length > 0 ? { resolved_messages: resolved } : {})
 }
 
 export function deleteLastMessage() {
-  // Цей рядок теж відновлює папку, якщо її хтось видалив
-  fs.mkdirSync(path.dirname(LAST_MESSAGE_FILE), { recursive: true })
-  // Замість видалення ми просто чистимо файл. Git буде задоволений.
-  fs.writeFileSync(LAST_MESSAGE_FILE, "{}")
+  clearActiveMessage()
 }
 
 export function checkIsNight() {
