@@ -18,13 +18,19 @@ import {
   saveLastMessage,
 } from "./helpers.js"
 
-async function getInfo() {
-  console.log("🌀 Getting info...")
+const GET_INFO_MAX_ATTEMPTS = 3
+const GET_INFO_RETRY_DELAY_MS = 5000
+
+async function getInfo(attempt = 1) {
+  console.log(
+    `🌀 Getting info${attempt > 1 ? ` (attempt ${attempt}/${GET_INFO_MAX_ATTEMPTS})` : ""}...`
+  )
 
   const browser = await chromium.launch({ headless: true })
-  const browserPage = await browser.newPage()
+  let lastError
 
   try {
+    const browserPage = await browser.newPage()
     await browserPage.goto(SHUTDOWNS_PAGE, {
       waitUntil: "load",
       timeout: 60000, // Збільшимо таймаут до 60с, бо сайт ДТЕК буває повільним
@@ -60,13 +66,30 @@ async function getInfo() {
       { CITY, STREET, csrfToken }
     )
 
+    if (!info?.data) {
+      throw Error("empty response or missing data")
+    }
+
     console.log("✅ Getting info finished.")
     return info
   } catch (error) {
-    throw Error(`❌ Getting info failed: ${error.message}`)
+    lastError = error
+    console.error(`❌ Getting info failed: ${error.message}`)
   } finally {
     await browser.close()
   }
+
+  if (attempt < GET_INFO_MAX_ATTEMPTS) {
+    console.log(`⏳ Retrying in ${GET_INFO_RETRY_DELAY_MS / 1000}s...`)
+    await new Promise((resolve) =>
+      setTimeout(resolve, GET_INFO_RETRY_DELAY_MS)
+    )
+    return await getInfo(attempt + 1)
+  }
+
+  throw Error(
+    `❌ Getting info failed after ${GET_INFO_MAX_ATTEMPTS} attempts: ${lastError?.message}`
+  )
 }
 
 function checkIsOutage(info) {
@@ -226,6 +249,29 @@ async function callTelegram(method, payload) {
   return await response.json()
 }
 
+async function deletePinServiceMessage(pinnedMessageId) {
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+
+    const data = await callTelegram("getUpdates", {
+      offset: -20,
+      allowed_updates: ["message", "channel_post"],
+    })
+    if (!data.ok || !Array.isArray(data.result)) return
+
+    for (const update of data.result) {
+      const post = update.message || update.channel_post
+      if (!post?.pinned_message) continue
+      if (String(post.chat?.id) !== String(TELEGRAM_CHAT_ID)) continue
+      if (post.pinned_message.message_id !== pinnedMessageId) continue
+
+      await deleteMessageById(post.message_id)
+    }
+  } catch (error) {
+    console.error("🟡 Failed to delete pin service message:", error.message)
+  }
+}
+
 async function pinMessage(messageId) {
   try {
     const data = await callTelegram("pinChatMessage", {
@@ -235,6 +281,7 @@ async function pinMessage(messageId) {
     })
     if (data.ok) {
       console.log("📌 Message pinned silently.")
+      await deletePinServiceMessage(messageId)
     } else {
       console.error("🟡 Failed to pin message:", data.description)
     }
@@ -464,4 +511,7 @@ async function run() {
   }
 }
 
-run().catch((error) => console.error(error.message))
+run().catch((error) => {
+  console.error(error.message)
+  process.exitCode = 1
+})
