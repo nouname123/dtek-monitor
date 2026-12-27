@@ -4,7 +4,7 @@ import path from "node:path"
 import { LAST_MESSAGE_FILE } from "./constants.js"
 
 export function capitalize(str) {
-  if (typeof str !== "string") return ""
+  if (typeof str !== "string" || !str) return ""
   return str[0].toUpperCase() + str.slice(1).toLowerCase()
 }
 
@@ -24,7 +24,14 @@ export function loadLastMessage() {
   }
 }
 
-export function saveLastMessage({ date, message_id } = {}) {
+export function saveLastMessage({
+  date,
+  message_id,
+  sub_type,
+  start_date,
+  end_date,
+  reply_message_ids = [],
+} = {}) {
   // Цей рядок автоматично створює папку artifacts, якщо її немає
   fs.mkdirSync(path.dirname(LAST_MESSAGE_FILE), { recursive: true })
   fs.writeFileSync(
@@ -32,6 +39,10 @@ export function saveLastMessage({ date, message_id } = {}) {
     JSON.stringify({
       message_id,
       date,
+      sub_type,
+      start_date,
+      end_date,
+      reply_message_ids,
     })
   )
 }
@@ -41,6 +52,18 @@ export function deleteLastMessage() {
   fs.mkdirSync(path.dirname(LAST_MESSAGE_FILE), { recursive: true })
   // Замість видалення ми просто чистимо файл. Git буде задоволений.
   fs.writeFileSync(LAST_MESSAGE_FILE, "{}")
+}
+
+export function checkIsNight() {
+  const hour = Number(
+    new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Europe/Kyiv",
+      hour: "2-digit",
+      hourCycle: "h23",
+    }).format(new Date())
+  )
+
+  return hour >= 22 || hour < 8
 }
 
 export function getCurrentTime() {

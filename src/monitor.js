@@ -11,6 +11,7 @@ import {
 
 import {
   capitalize,
+  checkIsNight,
   deleteLastMessage,
   getCurrentTime,
   loadLastMessage,
@@ -77,7 +78,12 @@ function checkIsOutage(info) {
     throw Error("❌ Power outage info missed or empty response.")
   }
 
-  const { sub_type, start_date, end_date, type } = info?.data?.[HOUSE] || {}
+  const house = info.data[HOUSE]
+  if (!house) {
+    throw Error(`❌ House "${HOUSE}" not found in DTEK response.`)
+  }
+
+  const { sub_type, start_date, end_date, type } = house
   
   // Перевірка: чи є хоч якісь дані про відключення
   const isOutageDetected =
@@ -119,7 +125,141 @@ function generateMessage(info) {
   ].join("\n")
 }
 
-async function sendNotification(message) {
+function getOutageSnapshot(info) {
+  const { sub_type, start_date, end_date } = info?.data?.[HOUSE] || {}
+  return {
+    sub_type: (sub_type || "").trim(),
+    start_date: (start_date || "").trim(),
+    end_date: (end_date || "").trim(),
+  }
+}
+
+function hasSnapshot(lastMessage) {
+  return (
+    lastMessage.sub_type !== undefined ||
+    lastMessage.start_date !== undefined ||
+    lastMessage.end_date !== undefined
+  )
+}
+
+function buildChangeMessage(prev, curr) {
+  const lines = []
+
+  if ((prev.sub_type || "") !== curr.sub_type) {
+    const prevReason = capitalize(prev.sub_type) || "Невідомо"
+    const currReason = capitalize(curr.sub_type) || "Невідомо"
+    lines.push(
+      `⚠️ <b>Причину змінено:</b> <i>${prevReason}</i> → <i>${currReason}</i>`
+    )
+  }
+
+  if ((prev.start_date || "") !== curr.start_date) {
+    const prevStart = prev.start_date || "Невідомо"
+    const currStart = curr.start_date || "Невідомо"
+    lines.push(
+      `🔄 <b>Час початку змінено:</b> <code>${prevStart}</code> → <code>${currStart}</code>`
+    )
+  }
+
+  if ((prev.end_date || "") !== curr.end_date) {
+    const prevEnd = prev.end_date || "Невідомо"
+    const currEnd = curr.end_date || "Невідомо"
+    lines.push(
+      `🔄 <b>Час відновлення змінено:</b> <code>${prevEnd}</code> → <code>${currEnd}</code>`
+    )
+  }
+
+  return lines.length > 0 ? lines.join("\n") : null
+}
+
+function isMessageLostError(description) {
+  return /message to edit not found|message can't be edited|message_id_invalid/i.test(
+    description || ""
+  )
+}
+
+async function callTelegram(method, payload) {
+  const response = await fetch(
+    `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/${method}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  )
+  return await response.json()
+}
+
+async function pinMessage(messageId) {
+  try {
+    const data = await callTelegram("pinChatMessage", {
+      chat_id: TELEGRAM_CHAT_ID,
+      message_id: messageId,
+      disable_notification: true,
+    })
+    if (data.ok) {
+      console.log("📌 Message pinned silently.")
+    } else {
+      console.error("🟡 Failed to pin message:", data.description)
+    }
+  } catch (error) {
+    console.error("🟡 Failed to pin message:", error.message)
+  }
+}
+
+async function unpinMessage(messageId) {
+  try {
+    const data = await callTelegram("unpinChatMessage", {
+      chat_id: TELEGRAM_CHAT_ID,
+      message_id: messageId,
+    })
+    if (data.ok) {
+      console.log("📍 Message unpinned.")
+    } else {
+      console.error("🟡 Failed to unpin message:", data.description)
+    }
+  } catch (error) {
+    console.error("🟡 Failed to unpin message:", error.message)
+  }
+}
+
+async function deleteMessageById(messageId) {
+  try {
+    const data = await callTelegram("deleteMessage", {
+      chat_id: TELEGRAM_CHAT_ID,
+      message_id: messageId,
+    })
+    if (data.ok) {
+      console.log(`🗑️ Message ${messageId} deleted successfully.`)
+    } else {
+      console.error(
+        `🟡 Failed to delete message ${messageId}:`,
+        data.description
+      )
+    }
+  } catch (error) {
+    console.error(`🔴 Failed to delete message ${messageId}:`, error.message)
+  }
+}
+
+async function deleteTrackedMessages(lastMessage) {
+  if (lastMessage.message_id) {
+    await unpinMessage(lastMessage.message_id)
+  }
+
+  const replyIds = Array.isArray(lastMessage.reply_message_ids)
+    ? lastMessage.reply_message_ids
+    : []
+  for (const replyId of replyIds) {
+    await deleteMessageById(replyId)
+  }
+
+  if (lastMessage.message_id) {
+    await deleteMessageById(lastMessage.message_id)
+  }
+}
+
+async function sendNotification(message, snapshot, allowRecreate = true) {
   if (!TELEGRAM_BOT_TOKEN)
     throw Error("❌ Missing telegram bot token or chat id.")
   if (!TELEGRAM_CHAT_ID) throw Error("❌ Missing telegram chat id.")
@@ -127,48 +267,129 @@ async function sendNotification(message) {
   console.log("🌀 Sending notification...")
 
   const lastMessage = loadLastMessage() || {}
-  
+  const disableNotification = checkIsNight()
+
   // Логіка проста: якщо message_id є — Telegram відредагує старе повідомлення.
-  // Якщо немає — надішле нове.
+  // Якщо немає — надішле нове та закріпить його без звуку.
   try {
-    const response = await fetch(
-      `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/${
-        lastMessage.message_id ? "editMessageText" : "sendMessage"
-      }`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          chat_id: TELEGRAM_CHAT_ID,
-          text: message,
-          parse_mode: "HTML",
-          message_id: lastMessage.message_id ?? undefined,
-          disable_notification: true // РЯДОК ДЛЯ БЕЗЗВУЧНОГО РЕЖИМУ
-        }),
-      }
-    )
+    if (!lastMessage.message_id) {
+      const data = await callTelegram("sendMessage", {
+        chat_id: TELEGRAM_CHAT_ID,
+        text: message,
+        parse_mode: "HTML",
+        disable_notification: disableNotification,
+      })
 
-    const data = await response.json()
-    
-    // Якщо Telegram каже, що повідомлення не змінилося (ми шлемо той самий текст),
-    // він може повернути помилку, але це ок.
-    if (!data.ok && data.description?.includes("message is not modified")) {
-       console.log("🟡 Message content is the same, skipping update.")
-       return
-    }
-
-    if (data.ok) {
-        saveLastMessage(data.result)
-        console.log("🟢 Notification sent/updated.")
-    } else {
+      if (data.ok) {
+        saveLastMessage({
+          message_id: data.result.message_id,
+          date: data.result.date,
+          ...snapshot,
+          reply_message_ids: [],
+        })
+        console.log(
+          `🟢 Notification sent (${disableNotification ? "silent night" : "sound day"}).`
+        )
+        await pinMessage(data.result.message_id)
+      } else {
         console.error("🔴 Telegram API error:", data)
+      }
+      return
     }
 
+    const data = await callTelegram("editMessageText", {
+      chat_id: TELEGRAM_CHAT_ID,
+      message_id: lastMessage.message_id,
+      text: message,
+      parse_mode: "HTML",
+    })
+
+    // Якщо повідомлення видалили вручну — скидаємо стан (і старі reply) та шлемо нове
+    if (!data.ok && isMessageLostError(data.description)) {
+      console.log("🟡 Previous message not found/editable, resetting state...")
+      const replyIds = Array.isArray(lastMessage.reply_message_ids)
+        ? lastMessage.reply_message_ids
+        : []
+      for (const replyId of replyIds) {
+        await deleteMessageById(replyId)
+      }
+      deleteLastMessage()
+
+      if (allowRecreate) {
+        return await sendNotification(message, snapshot, false)
+      }
+      return
+    }
+
+    const isNotModified =
+      !data.ok && data.description?.includes("message is not modified")
+
+    if (!data.ok && !isNotModified) {
+      console.error("🔴 Telegram API error:", data)
+      return
+    }
+
+    if (isNotModified) {
+      console.log("🟡 Message content is the same, skipping edit.")
+    } else {
+      console.log("🟢 Notification updated.")
+    }
+
+    const updatedDate = data.ok ? data.result.date : lastMessage.date
+    const replyIds = Array.isArray(lastMessage.reply_message_ids)
+      ? [...lastMessage.reply_message_ids]
+      : []
+
+    const changeText = hasSnapshot(lastMessage)
+      ? buildChangeMessage(lastMessage, snapshot)
+      : null
+
+    if (changeText) {
+      const replyData = await callTelegram("sendMessage", {
+        chat_id: TELEGRAM_CHAT_ID,
+        text: changeText,
+        parse_mode: "HTML",
+        disable_notification: disableNotification,
+        reply_parameters: {
+          message_id: lastMessage.message_id,
+          allow_sending_without_reply: true,
+        },
+      })
+
+      if (replyData.ok) {
+        replyIds.push(replyData.result.message_id)
+        saveLastMessage({
+          message_id: lastMessage.message_id,
+          date: updatedDate,
+          ...snapshot,
+          reply_message_ids: replyIds,
+        })
+        console.log(
+          `🔁 Change reply sent (${disableNotification ? "silent night" : "sound day"}).`
+        )
+      } else {
+        console.error("🔴 Failed to send change reply:", replyData)
+        saveLastMessage({
+          message_id: lastMessage.message_id,
+          date: updatedDate,
+          sub_type: lastMessage.sub_type,
+          start_date: lastMessage.start_date,
+          end_date: lastMessage.end_date,
+          reply_message_ids: replyIds,
+        })
+      }
+      return
+    }
+
+    saveLastMessage({
+      message_id: lastMessage.message_id,
+      date: updatedDate,
+      ...snapshot,
+      reply_message_ids: replyIds,
+    })
   } catch (error) {
     console.log("🔴 Notification failed.", error.message)
-    // Якщо сталася критична помилка відправки (наприклад, видалили повідомлення вручну),
-    // можна видалити файл, щоб наступного разу надіслати нове.
-    // deleteLastMessage()
+    // На мережевих помилках файл НЕ видаляємо, щоб не втратити зв'язок з повідомленням.
   }
 }
 
@@ -179,34 +400,20 @@ async function run() {
   // Сценарій 1: Світло Є
   if (!isOutage) {
     const lastMessage = loadLastMessage()
-    
+
     // Якщо у нас зберігся файл про відключення, значить світло ТІЛЬКИ ЩО дали
     if (lastMessage) {
-        console.log("💚 Power restored! Deleting previous outage message...")
-        
-        // Видаляємо повідомлення про відключення
-        try {
-            if (lastMessage.message_id) {
-                await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/deleteMessage`, {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                        chat_id: TELEGRAM_CHAT_ID,
-                        message_id: lastMessage.message_id
-                    })
-                })
-                console.log("🗑️ Message deleted successfully.")
-            }
-        } catch (error) {
-            console.error("🔴 Failed to delete message:", error.message)
-        }
-        
-        // Тепер можна видаляти файл.
-        // Наступне відключення прийде новим повідомленням.
-        deleteLastMessage()
+      console.log("💚 Power restored! Cleaning up outage messages...")
+
+      // Відкріплюємо основне повідомлення, видаляємо всі reply про перенесення та саме повідомлення
+      await deleteTrackedMessages(lastMessage)
+
+      // Тепер можна чистити файл.
+      // Наступне відключення прийде новим повідомленням.
+      deleteLastMessage()
     } else {
-        // Світла нема, файлу нема — все стабільно добре, нічого не робимо
-        console.log("✅ Stable power supply. No action needed.")
+      // Світло є, файлу нема — все стабільно добре, нічого не робимо
+      console.log("✅ Stable power supply. No action needed.")
     }
     return
   }
@@ -214,7 +421,8 @@ async function run() {
   // Сценарій 2: Світла НЕМАЄ (isOutage = true)
   if (isOutage) {
     const message = generateMessage(info)
-    await sendNotification(message)
+    const snapshot = getOutageSnapshot(info)
+    await sendNotification(message, snapshot)
   }
 }
 
