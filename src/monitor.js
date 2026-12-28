@@ -162,26 +162,77 @@ function buildPinnedTitle(subType, startDate, endDate) {
   return `${label} • ${endLabel}`
 }
 
-function generateMessage(info) {
+const MAX_HISTORY_ENTRIES = 10
+
+function appendUniqueHistory(history, previousValue) {
+  const list = Array.isArray(history) ? [...history] : []
+  const cleaned = (previousValue || "").trim()
+  if (!cleaned) return list
+  if (list[list.length - 1] !== cleaned) {
+    list.push(cleaned)
+  }
+  return list.slice(-MAX_HISTORY_ENTRIES)
+}
+
+function formatFieldWithHistory(label, history, currentValue, tag) {
+  const prevItems = Array.isArray(history) ? history.filter(Boolean) : []
+  if (prevItems.length === 0) {
+    return `${label} <${tag}>${currentValue}</${tag}>`
+  }
+  const struck = prevItems.map((item) => `<s>${item}</s>`).join("\n")
+  return `${label}\n${struck}\n<${tag}>${currentValue}</${tag}>`
+}
+
+function formatPeriod(startDate, endDate) {
+  const begin = startDate ? startDate.trim() : "Невідомо"
+  const end = endDate ? endDate.trim() : "Невідомо"
+  return `${begin} — ${end}`
+}
+
+function computeNextHistory(lastMessage, snapshot) {
+  let reasonHistory = Array.isArray(lastMessage?.reason_history)
+    ? [...lastMessage.reason_history]
+    : []
+  let periodHistory = Array.isArray(lastMessage?.period_history)
+    ? [...lastMessage.period_history]
+    : []
+
+  if (lastMessage && hasSnapshot(lastMessage)) {
+    const prevReason = capitalize(lastMessage.sub_type) || "Невідомо"
+    const currReason = capitalize(snapshot.sub_type) || "Невідомо"
+    if (prevReason !== currReason) {
+      reasonHistory = appendUniqueHistory(reasonHistory, prevReason)
+    }
+
+    const prevPeriod = formatPeriod(lastMessage.start_date, lastMessage.end_date)
+    const currPeriod = formatPeriod(snapshot.start_date, snapshot.end_date)
+    if (prevPeriod !== currPeriod) {
+      periodHistory = appendUniqueHistory(periodHistory, prevPeriod)
+    }
+  }
+
+  return { reasonHistory, periodHistory }
+}
+
+function generateMessage(info, { reason_history = [], period_history = [] } = {}) {
   console.log("🌀 Generating message...")
 
   const { sub_type, start_date, end_date } = info?.data?.[HOUSE] || {}
   const { updateTimestamp } = info || {}
 
   const reason = capitalize(sub_type) || "Невідомо"
-  const begin = start_date ? start_date.trim() : "Невідомо"
-  const end = end_date ? end_date.trim() : "Невідомо"
+  const period = formatPeriod(start_date, end_date)
   const update = updateTimestamp || "Невідомо"
   const title = buildPinnedTitle(sub_type, start_date, end_date)
 
   return [
     `<b>${title}</b>`,
     "",
-    `⚠️ <b>Причина:</b> <i>${reason}</i>`,
-    `🕒 <b>Період:</b> <code>${begin} — ${end}</code>`,
+    formatFieldWithHistory("⚠️ <b>Причина:</b>", reason_history, reason, "i"),
+    formatFieldWithHistory("🕒 <b>Період:</b>", period_history, period, "code"),
     "",
     `<blockquote>🤖 Автоматичне сповіщення за даними <a href="${SHUTDOWNS_PAGE}">сайту ДТЕК</a>.`,
-    "Інформація оновлюється кожні 10 хвилин. Після відновлення електропостачання повідомлення видалиться через добу.</blockquote>",
+    "Інформація оновлюється кожні 10 хвилин. Після відновлення повідомлення буде позначено як завершене.</blockquote>",
     "",
     `🔄 <i>Оновлено на сайті: ${update}</i>`,
     `👁 <i>Перевірено: ${getCurrentTime()}</i>`,
@@ -191,18 +242,27 @@ function generateMessage(info) {
 function generateResolvedMessage(lastMessage, info) {
   const { updateTimestamp } = info || {}
   const reason = capitalize(lastMessage.sub_type) || "Невідомо"
-  const begin = lastMessage.start_date ? lastMessage.start_date.trim() : "Невідомо"
-  const end = lastMessage.end_date ? lastMessage.end_date.trim() : "Невідомо"
+  const period = formatPeriod(lastMessage.start_date, lastMessage.end_date)
   const update = updateTimestamp || "Невідомо"
 
   return [
     "<b>✅ Завершено • Електропостачання</b>",
     "",
-    `⚠️ <b>Причина:</b> <i>${reason}</i>`,
-    `🕒 <b>Було заплановано:</b> <code>${begin} — ${end}</code>`,
+    formatFieldWithHistory(
+      "⚠️ <b>Причина:</b>",
+      lastMessage.reason_history,
+      reason,
+      "i"
+    ),
+    formatFieldWithHistory(
+      "🕒 <b>Було заплановано:</b>",
+      lastMessage.period_history,
+      period,
+      "code"
+    ),
     "",
     `<blockquote>🤖 За даними <a href="${SHUTDOWNS_PAGE}">сайту ДТЕК</a> обмеження більше не зафіксовано.`,
-    "Це повідомлення та відповіді до нього видаляться через добу.</blockquote>",
+    "Це повідомлення залишається в історії гілки.</blockquote>",
     "",
     `🔄 <i>Оновлено на сайті: ${update}</i>`,
     `👁 <i>Перевірено: ${getCurrentTime()}</i>`,
@@ -380,7 +440,7 @@ function getTopicPayload() {
   return { message_thread_id: id }
 }
 
-async function sendNotification(message, snapshot, allowRecreate = true) {
+async function sendNotification(info, snapshot, allowRecreate = true) {
   if (!TELEGRAM_BOT_TOKEN)
     throw Error("❌ Missing telegram bot token or chat id.")
   if (!TELEGRAM_CHAT_ID) throw Error("❌ Missing telegram chat id.")
@@ -389,9 +449,17 @@ async function sendNotification(message, snapshot, allowRecreate = true) {
 
   const lastMessage = loadLastMessage() || {}
   const disableNotification = checkIsNight()
+  const { reasonHistory, periodHistory } = computeNextHistory(
+    lastMessage.message_id ? lastMessage : null,
+    snapshot
+  )
+  const message = generateMessage(info, {
+    reason_history: reasonHistory,
+    period_history: periodHistory,
+  })
 
-  // Логіка проста: якщо message_id є — Telegram відредагує старе повідомлення.
-  // Якщо немає — надішле нове та закріпить його без звуку.
+  // Логіка проста: якщо message_id є — Telegram відредагує старе повідомлення з історією змін.
+  // Якщо немає — надішле нове в гілку та закріпить його без звуку.
   try {
     if (!lastMessage.message_id) {
       const data = await callTelegram("sendMessage", {
@@ -409,6 +477,8 @@ async function sendNotification(message, snapshot, allowRecreate = true) {
           date: data.result.date,
           ...snapshot,
           reply_message_ids: [],
+          reason_history: [],
+          period_history: [],
         })
         console.log(
           `🟢 Notification sent (${disableNotification ? "silent night" : "sound day"}).`
@@ -428,19 +498,13 @@ async function sendNotification(message, snapshot, allowRecreate = true) {
       link_preview_options: { is_disabled: true },
     })
 
-    // Якщо повідомлення видалили вручну — скидаємо стан (і старі reply) та шлемо нове
+    // Якщо повідомлення видалили вручну — скидаємо активний стан і шлемо нове (інші повідомлення не чіпаємо)
     if (!data.ok && isMessageLostError(data.description)) {
       console.log("🟡 Previous message not found/editable, resetting state...")
-      const replyIds = Array.isArray(lastMessage.reply_message_ids)
-        ? lastMessage.reply_message_ids
-        : []
-      for (const replyId of replyIds) {
-        await deleteMessageById(replyId)
-      }
-      deleteLastMessage()
+      clearActiveMessage()
 
       if (allowRecreate) {
-        return await sendNotification(message, snapshot, false)
+        return await sendNotification(info, snapshot, false)
       }
       return
     }
@@ -487,12 +551,15 @@ async function sendNotification(message, snapshot, allowRecreate = true) {
           date: updatedDate,
           ...snapshot,
           reply_message_ids: replyIds,
+          reason_history: reasonHistory,
+          period_history: periodHistory,
         })
         console.log(
           `🔁 Change reply sent (${disableNotification ? "silent night" : "sound day"}).`
         )
       } else {
         console.error("🔴 Failed to send change reply:", replyData)
+        // Історію й снапшот оновлюємо окремо: якщо reply не пройшов, залишаємо старий снапшот для повтору reply
         saveLastMessage({
           message_id: lastMessage.message_id,
           date: updatedDate,
@@ -500,6 +567,8 @@ async function sendNotification(message, snapshot, allowRecreate = true) {
           start_date: lastMessage.start_date,
           end_date: lastMessage.end_date,
           reply_message_ids: replyIds,
+          reason_history: lastMessage.reason_history || [],
+          period_history: lastMessage.period_history || [],
         })
       }
       return
@@ -510,6 +579,8 @@ async function sendNotification(message, snapshot, allowRecreate = true) {
       date: updatedDate,
       ...snapshot,
       reply_message_ids: replyIds,
+      reason_history: reasonHistory,
+      period_history: periodHistory,
     })
   } catch (error) {
     console.log("🔴 Notification failed.", error.message)
@@ -517,47 +588,14 @@ async function sendNotification(message, snapshot, allowRecreate = true) {
   }
 }
 
-async function cleanupExpiredResolvedMessages() {
-  const resolved = loadResolvedMessages()
-  if (resolved.length === 0) return
-
-  const now = Date.now()
-  const expired = []
-  const stillPending = []
-
-  for (const entry of resolved) {
-    const resolvedAt = Number(entry?.resolved_at || 0)
-    if (now - resolvedAt >= RESOLVED_RETENTION_MS) {
-      expired.push(entry)
-    } else {
-      stillPending.push(entry)
-    }
-  }
-
-  if (expired.length === 0) return
-
-  console.log(
-    `🧹 Cleaning up ${expired.length} resolved outage message(s) older than 24h...`
-  )
-  for (const entry of expired) {
-    await deleteTrackedMessages(entry)
-  }
-
-  saveResolvedMessages(stillPending)
-}
-
 async function markOutageResolved(lastMessage, info) {
   console.log(
-    "💚 Power restored! Unpinning and marking message as resolved (will delete in 24h)..."
+    "💚 Power restored! Unpinning and marking message as resolved (keeping in history)..."
   )
 
   if (lastMessage.message_id) {
     await unpinMessage(lastMessage.message_id)
   }
-
-  const replyIds = Array.isArray(lastMessage.reply_message_ids)
-    ? lastMessage.reply_message_ids
-    : []
 
   try {
     const resolvedText = generateResolvedMessage(lastMessage, info)
@@ -570,13 +608,8 @@ async function markOutageResolved(lastMessage, info) {
     })
 
     if (!data.ok && isMessageLostError(data.description)) {
-      console.log(
-        "🟡 Outage message was already deleted manually, cleaning up replies..."
-      )
-      for (const replyId of replyIds) {
-        await deleteMessageById(replyId)
-      }
-      clearActiveMessage()
+      console.log("🟡 Outage message was already deleted manually, clearing state...")
+      clearActiveMessage({ resolved_messages: [] })
       return
     }
 
@@ -587,16 +620,8 @@ async function markOutageResolved(lastMessage, info) {
       return
     }
 
-    const resolvedList = [
-      ...loadResolvedMessages(),
-      {
-        message_id: lastMessage.message_id,
-        reply_message_ids: replyIds,
-        resolved_at: Date.now(),
-      },
-    ]
-    clearActiveMessage({ resolved_messages: resolvedList })
-    console.log("🟢 Message marked as resolved and queued for 24h cleanup.")
+    clearActiveMessage({ resolved_messages: [] })
+    console.log("🟢 Message marked as resolved and kept in history.")
   } catch (error) {
     console.error("🔴 Failed to mark outage as resolved:", error.message)
     // На мережевих помилках залишаємо активний стан, щоб наступна перевірка повторила.
@@ -607,18 +632,13 @@ async function run() {
   const info = await getInfo()
   const isOutage = checkIsOutage(info)
 
-  // Завжди перевіряємо, чи не минула доба для вже завершених повідомлень
-  await cleanupExpiredResolvedMessages()
-
   // Сценарій 1: Світло Є
   if (!isOutage) {
     const lastMessage = loadLastMessage()
 
-    // Якщо у нас зберігся активний запис про відключення, значить світло ТІЛЬКИ ЩО дали
     if (lastMessage) {
       await markOutageResolved(lastMessage, info)
     } else {
-      // Світло є, активного повідомлення нема — все стабільно добре
       console.log("✅ Stable power supply. No action needed.")
     }
     return
@@ -626,9 +646,8 @@ async function run() {
 
   // Сценарій 2: Світла НЕМАЄ (isOutage = true)
   if (isOutage) {
-    const message = generateMessage(info)
     const snapshot = getOutageSnapshot(info)
-    await sendNotification(message, snapshot)
+    await sendNotification(info, snapshot)
   }
 }
 

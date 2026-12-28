@@ -54,6 +54,8 @@ export function saveLastMessage({
   start_date,
   end_date,
   reply_message_ids = [],
+  reason_history = [],
+  period_history = [],
   resolved_messages,
 } = {}) {
   const existing = loadRawState()
@@ -71,6 +73,12 @@ export function saveLastMessage({
     start_date,
     end_date,
     reply_message_ids,
+  }
+  if (Array.isArray(reason_history) && reason_history.length > 0) {
+    nextState.reason_history = reason_history
+  }
+  if (Array.isArray(period_history) && period_history.length > 0) {
+    nextState.period_history = period_history
   }
   if (resolved.length > 0) {
     nextState.resolved_messages = resolved
@@ -91,6 +99,18 @@ export function saveResolvedMessages(resolvedMessages) {
     nextState.reply_message_ids = Array.isArray(existing.reply_message_ids)
       ? existing.reply_message_ids
       : []
+    if (
+      Array.isArray(existing.reason_history) &&
+      existing.reason_history.length > 0
+    ) {
+      nextState.reason_history = existing.reason_history
+    }
+    if (
+      Array.isArray(existing.period_history) &&
+      existing.period_history.length > 0
+    ) {
+      nextState.period_history = existing.period_history
+    }
   }
   if (Array.isArray(resolvedMessages) && resolvedMessages.length > 0) {
     nextState.resolved_messages = resolvedMessages
