@@ -244,28 +244,30 @@ function generateResolvedMessage(lastMessage, info) {
   const reason = capitalize(lastMessage.sub_type) || "Невідомо"
   const period = formatPeriod(lastMessage.start_date, lastMessage.end_date)
   const update = updateTimestamp || "Невідомо"
+  const checkedAt = getCurrentTime()
 
-  return [
-    "<b>✅ Завершено • Електропостачання</b>",
-    "",
+  const quoteLines = [
     formatFieldWithHistory(
-      "⚠️ <b>Причина:</b>",
+      "Причина:",
       lastMessage.reason_history,
       reason,
       "i"
     ),
     formatFieldWithHistory(
-      "🕒 <b>Було заплановано:</b>",
+      "Період:",
       lastMessage.period_history,
       period,
       "code"
     ),
+    `Оновлено на сайті: ${update}`,
+    `Перевірено: ${checkedAt}`,
     "",
-    `<blockquote>🤖 За даними <a href="${SHUTDOWNS_PAGE}">сайту ДТЕК</a> обмеження більше не зафіксовано.`,
-    "Це повідомлення залишається в історії гілки.</blockquote>",
-    "",
-    `🔄 <i>Оновлено на сайті: ${update}</i>`,
-    `👁 <i>Перевірено: ${getCurrentTime()}</i>`,
+    `Сайт <a href="${SHUTDOWNS_PAGE}">ДТЕК</a> перестав показувати ці дані, тому подію автоматично позначено як завершену.`,
+  ]
+
+  return [
+    `✅ <b>Електропостачання</b> · завершено <i>(${checkedAt})</i>`,
+    `<blockquote expandable>${quoteLines.join("\n")}</blockquote>`,
   ].join("\n")
 }
 
