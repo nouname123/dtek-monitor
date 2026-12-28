@@ -143,7 +143,7 @@ function buildPinnedTitle(subType, startDate, endDate) {
   const lowerReason = (subType || "").toLowerCase()
   const isEmergency =
     lowerReason.includes("авар") || lowerReason.includes("екст")
-  const label = isEmergency ? "🚨 Аварійне" : "🪫 Немає світла"
+  const label = isEmergency ? "🚨 Аварія світла" : "🪫 Немає світла"
 
   const start = parseDateTime(startDate)
   const end = parseDateTime(endDate)
