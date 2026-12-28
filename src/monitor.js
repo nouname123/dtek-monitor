@@ -3,6 +3,7 @@ import { chromium } from "playwright"
 import {
   TELEGRAM_BOT_TOKEN,
   TELEGRAM_CHAT_ID,
+  TELEGRAM_TOPIC_ID,
   CITY,
   STREET,
   HOUSE,
@@ -368,6 +369,17 @@ async function deleteTrackedMessages(lastMessage) {
   }
 }
 
+function getTopicPayload() {
+  const raw = (TELEGRAM_TOPIC_ID || "").trim()
+  if (!raw) return {}
+  const id = Number(raw)
+  if (!Number.isInteger(id) || id <= 0) {
+    console.warn(`🟡 Invalid TELEGRAM_TOPIC_ID "${raw}", ignoring.`)
+    return {}
+  }
+  return { message_thread_id: id }
+}
+
 async function sendNotification(message, snapshot, allowRecreate = true) {
   if (!TELEGRAM_BOT_TOKEN)
     throw Error("❌ Missing telegram bot token or chat id.")
@@ -384,6 +396,7 @@ async function sendNotification(message, snapshot, allowRecreate = true) {
     if (!lastMessage.message_id) {
       const data = await callTelegram("sendMessage", {
         chat_id: TELEGRAM_CHAT_ID,
+        ...getTopicPayload(),
         text: message,
         parse_mode: "HTML",
         disable_notification: disableNotification,
