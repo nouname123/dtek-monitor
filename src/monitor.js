@@ -596,12 +596,16 @@ async function sendNotification(info, snapshot, allowRecreate = true) {
 
 async function markOutageResolved(lastMessage, info) {
   console.log(
-    "💚 Power restored! Unpinning and marking message as resolved (keeping in history)..."
+    "💚 Power restored! Unpinning, deleting update replies, and marking message as resolved..."
   )
 
   if (lastMessage.message_id) {
     await unpinMessage(lastMessage.message_id)
   }
+
+  const replyIds = Array.isArray(lastMessage.reply_message_ids)
+    ? lastMessage.reply_message_ids
+    : []
 
   try {
     const resolvedText = generateResolvedMessage(lastMessage, info)
@@ -614,7 +618,12 @@ async function markOutageResolved(lastMessage, info) {
     })
 
     if (!data.ok && isMessageLostError(data.description)) {
-      console.log("🟡 Outage message was already deleted manually, clearing state...")
+      console.log(
+        "🟡 Outage message was already deleted manually, deleting update replies..."
+      )
+      for (const replyId of replyIds) {
+        await deleteMessageById(replyId)
+      }
       clearActiveMessage({ resolved_messages: [] })
       return
     }
@@ -626,8 +635,14 @@ async function markOutageResolved(lastMessage, info) {
       return
     }
 
+    for (const replyId of replyIds) {
+      await deleteMessageById(replyId)
+    }
+
     clearActiveMessage({ resolved_messages: [] })
-    console.log("🟢 Message marked as resolved and kept in history.")
+    console.log(
+      "🟢 Message marked as resolved, update replies deleted, main kept in history."
+    )
   } catch (error) {
     console.error("🔴 Failed to mark outage as resolved:", error.message)
     // На мережевих помилках залишаємо активний стан, щоб наступна перевірка повторила.
